@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0](https://github.com/dgrauet/claude-skill-mlx-porting/compare/v2.3.0...v2.4.0) (2026-12-11)
+
+
+### Features
+
+* make pipeline parity against the unmodified reference the validation gate ([#8](https://github.com/dgrauet/claude-skill-mlx-porting/issues/8)) ([f68e3f3](https://github.com/dgrauet/claude-skill-mlx-porting/commit/f68e3f37ec9d8059f41828991de0d790875bd139))
+
 ## [2.3.0](https://github.com/dgrauet/claude-skill-mlx-porting/compare/v2.2.0...v2.3.0) (2026-07-18)
 
 
