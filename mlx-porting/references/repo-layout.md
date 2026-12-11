@@ -2,6 +2,17 @@
 
 Convention developed across LTX-2, Hunyuan3D-2.1, CogVideoX-Fun, Matrix-Game and others. Following this layout makes every port look the same — contributors can orient quickly, tests find the right paths, and `mlx-forge` recipes plug in predictably.
 
+## Mirror upstream first
+
+The layouts below are for what the upstream repo does not have, and for models that have no upstream repo to mirror. Where upstream has a file, the port's file sits next to it:
+
+- `pipeline.py` → `pipeline_mlx.py`, `unet/modules.py` → `unet/modules_mlx.py`, in the same directory, with the same class and method names (a `MLX` suffix on the class when both must be importable).
+- Upstream files are never edited. The only upstream files a fork touches are the README (an MLX section) and the requirements (appended MLX dependencies), so `git fetch upstream` keeps merging cleanly.
+- A reference class that lives in a library (a diffusers pipeline, a transformers model) is ported under the library's class and method names, in one module per library (`diffusers_mlx.py`).
+- A test can then check the mirror mechanically: same method names in the same order as the upstream class, parsed with `ast`.
+
+Do not regroup upstream's files into `model/`, `scheduler.py` or `config.py` because the tree below shows them. A port laid out on its own plan cannot be diffed against its source, and has to be laid out again later (it took a dedicated refactor on Hunyuan3D-2.1).
+
 ## Naming
 
 - GitHub fork / repo: `<OriginalModelName>-mlx`. Example: `Hunyuan3D-2.1-mlx`, `LTX-2-mlx`, `CogVideoX-Fun-mlx`.
@@ -186,7 +197,7 @@ Minimum pipeline:
 - **Parity tests** (needs torch) — run on PR to main only, gated behind `[parity]` extra install.
 - **E2E** (downloads weights, runs small golden input) — nightly, not per-push.
 
-Self-hosted macOS runner required — GitHub's Linux runners can't exercise MLX.
+Runners (measured December 2026): GitHub-hosted macOS arm64 runners (`macos-15`, `macos-26`) run MLX, Metal kernels included, but their capacity is constrained: a job can wait from one minute to several hours and is cancelled after 15 minutes in the queue, so plan for automatic reruns. Linux runners start at once and MLX ships Linux CPU wheels, but anything built on a Metal kernel fails there (`[metal_kernel] No Metal back-end`, for instance the mlx-arsenal rasterizer). Intel macOS runners have no MLX wheel. A self-hosted Mac avoids the queue.
 
 ## Release convention
 
