@@ -2,6 +2,14 @@
 
 Parity tests are the single most important tool when a port produces wrong output. They turn "the whole pipeline is broken" into "layer 17 diverges at max_abs = 0.3, focus there".
 
+They come at three levels, and each answers a different question:
+
+| Level | Question | When it passes |
+|---|---|---|
+| Layer / block | Where is the bug? | Move on to the next unit |
+| Unit (scheduler, VAE, image encoder, renderer method) against the reference or library object | Does this unit do what the reference's does? | Move on to the pipeline |
+| Pipeline, same inputs and noise | Is anything left? | The port is validated |
+
 **Past ports have skipped this step and paid for it.** Every `-mlx` fork should ship with a parity test harness, even if it lives behind an optional dependency.
 
 Note on code style: `.eval( )` (torch's eval-mode method) is written with a space between parentheses to sidestep a security-hook false-positive on the Python builtin. In real code write it as `pt_model.eval()`.
@@ -76,7 +84,7 @@ For fp32 parity testing:
 | Transformer block (attn + FFN + norms + residual) | `< 1e-4` | `< 1e-3` |
 | Full DiT / UNet pass | `< 1e-3` | `< 1e-2` |
 | Full VAE encode or decode | `< 1e-3` | `< 1e-2` |
-| End-to-end pipeline (denoising + VAE) | — | qualitative (PSNR > 35 dB on fixed input) |
+| Pipeline, MLX in fp32, same noise (latents, relative error) | `~1e-5` at every step | `< 1e-3` |
 
 For fp16 inference:
 
@@ -85,7 +93,9 @@ For fp16 inference:
 | Single layer | `< 1e-3` |
 | Transformer block | `< 5e-3` |
 | Full UNet / DiT pass | `< 1e-2` |
-| End-to-end | qualitative (PSNR > 30 dB) |
+| Pipeline, same noise: latents after the first step (relative) | a few `1e-4` |
+| Pipeline, same noise: latents at the last step (relative) | about `1e-2`, input-dependent |
+| Pipeline, same noise: decoded images | mean difference under `0.5/255` |
 
 **Anything at `max_abs > 1e-1` is a port bug, not numerical drift.** Stop and isolate.
 
@@ -120,19 +130,44 @@ tests/parity/fixtures/
 
 Same seed on both sides, same input bytes. Loaded identically via numpy. This avoids the `mx.random` vs `torch.manual_seed` incompatibility.
 
-## Pipeline-level parity (hardest)
+## Pipeline-level parity (the gate)
 
-Full pipeline parity is noisy because of samplers, schedulers, and free-running RNG. To compare:
+This is the comparison that validates a port. Layer and unit tests passed for months on a port whose pipeline was 53% off at the last step (`common-pitfalls.md` #10). It is not noisy once the random draws are injected: every difference left is the port or its rounding.
 
-1. Run PyTorch pipeline with a fixed seed; save:
-   - Initial noise tensor.
-   - Text embeddings.
-   - Final latents before VAE decode.
-   - Final pixel output.
-2. Load those same tensors in the MLX test. Inject them at each stage to bypass RNG.
-3. Compare at each stage: noise → embeddings → latents → pixels.
-4. If embeddings match but latents don't, the denoising loop is wrong (scheduler, DiT, or CFG).
-5. If latents match but pixels don't, the VAE is wrong.
+**Layout: one manual script** (`tests/compare_<stage>_pipeline_pytorch.py`), not collected by pytest, that:
+
+1. Prepares the inputs once, as the top-level wrapper passes them (reference image, control images, prompt).
+2. Draws every random tensor with numpy, in fp16 values: the initial latents and each VAE posterior sample, in the order the reference draws them.
+3. Runs the reference pipeline, unmodified, with those tensors injected (`latents=`, a patched `DiagonalGaussianDistribution.sample`) and a `callback_on_step_end` that records the latents after every step. `reference-oracle.md` covers running it on a Mac.
+4. Runs the MLX pipeline the same way, `--mlx-dtype fp16` (what ships) or `fp32`.
+5. Prints, per step, the relative error of the latents (`rms(mlx - ref) / rms(ref)`) and the maximum absolute error, then the image differences: mean, and share of pixels off by more than 20/255.
+
+**Reading the result:**
+
+| Observation | Meaning |
+|---|---|
+| fp32: about 1e-5 at every step | The port is the reference to float precision. |
+| fp16: a few 1e-4 after step 1, growing smoothly to about 1% | Rounding, amplified by the sampler. This is the expected shipped state. |
+| Percents after step 1 | Bug in the model or its conditioning. Compare one forward of the whole model per guidance batch to find which path. |
+| Small, then a jump at one step | Scheduler (order switch, corrector, last step). |
+| Latents match, images do not | VAE decode or the output quantization. |
+| fp32 fine, fp16 far off | A dtype leak or an fp32 island not reproduced. |
+
+How fast the fp16 error grows depends on the inputs: the same port measured 0.8% on one input and 5% on a synthetic one. Judge fp16 by the first step and by the fp32 run, not by a fixed last-step number.
+
+**Run it at the production configuration** (resolution, views or frames, steps, guidance) before calling the port validated. If the reference does not fit in memory there, make it fit in the harness (`reference-oracle.md`: blockwise attention, sliced decoding). Smaller configurations are useful on the way and are reported as such.
+
+**Record each run** in the port's status document: date, configuration, dtype of each side, the numbers, and what the comparison does not cover (for instance: the reference ran in float32 on the CPU, not in fp16 on CUDA).
+
+## Non-neural code
+
+Renderers, texture baking, inpainting and image operations get the same treatment as layers. Import the reference class into the test, replace only what cannot run (a CUDA rasterizer extension becomes a stand-in with the same interface), and compare method by method on the same inputs:
+
+- masks and index maps: exact;
+- float maps: `max_abs < 1e-4`;
+- 8-bit images: identical, which also checks the quantization (`round` or truncation).
+
+A test that only checks shapes, or that the output "looks right", does not compare anything.
 
 ## Making PyTorch an optional dependency
 
@@ -164,12 +199,14 @@ Invariant tests are **complementary**, not a substitute. They cannot catch:
 
 For porting, always include PyTorch-vs-MLX comparison, at least during initial development. Invariant tests can stay as the permanent regression suite once parity is locked.
 
-## When parity is "close enough"
+## When layer parity is "close enough"
 
-- fp32 parity at 1e-5 or better: ship it.
-- fp16 / bf16 parity at 1e-3: ship it, document the fp32 reference is the oracle.
+These thresholds decide when to stop working on a layer or a unit. They do not decide when to ship: that is the pipeline gate above.
+
+- fp32 parity at 1e-5 or better: done with this unit, go to the next.
+- fp16 / bf16 parity at 1e-3: done with this unit, document that the fp32 reference is the oracle.
 - 1e-2 to 1e-1: investigate. Often a small systematic bias from a missing `qk_norm` or off-by-one in RoPE offset.
-- Above 1e-1: do not ship. Bug.
+- Above 1e-1: bug.
 
 ## Regression safety
 

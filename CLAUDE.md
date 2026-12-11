@@ -54,5 +54,5 @@ gh pr merge --squash --auto             # auto-merge when CI is green
 ## Conventions
 
 - **Conventional commits required** (enforced by commitlint in CI). Common prefixes: `feat(pitfalls):`, `feat(skill):`, `fix:`, `chore:`, `ci:`, `docs:`.
-- **Pitfalls are numbered and append-only** in `mlx-porting/references/common-pitfalls.md`. New pitfalls get the next integer (currently #9) and a corresponding `feat(pitfalls): add #N — <topic>` commit.
+- **Pitfalls are numbered and append-only** in `mlx-porting/references/common-pitfalls.md`. New pitfalls get the next integer (currently #14) and a corresponding `feat(pitfalls): add #N — <topic>` commit.
 - **Don't refactor pitfall numbering** — referenced from `SKILL.md` checklists; renumbering breaks cross-references.

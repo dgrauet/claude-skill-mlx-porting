@@ -9,9 +9,11 @@ description: Port PyTorch / CUDA diffusion, transformer, LLM, audio, or 3D model
 
 This skill captures the workflow and pitfalls accumulated across ~10 production MLX ports (LTX-2, CogVideoX-Fun, Matrix-Game, VOID, Fish S2 Pro, Mistral Small, Qwen Image, Hunyuan3D-2.1, …). It is for **inference-only ports** on Apple Silicon using the `mlx-forge` (conversion) + `mlx-arsenal` (reusable ops) + `*-mlx` fork convention.
 
+**A port covers everything the reference executes between its input and its output.** That is the network modules, and also the pipeline class, the scheduler, the guidance arithmetic, the pre- and post-processing, the third-party library code the reference calls (diffusers, transformers, torch `F.*`, cv2, realesrgan) and the non-neural code (renderers, texture baking, image operations). Most of the divergences found in past ports were in that surrounding code, not in the layers.
+
 **Scope boundary — delegate:**
 - For writing or updating an *mlx-forge conversion recipe specifically*, invoke the `mlx-recipe` skill. It owns recipe completeness (text encoders, tokenizers, schedulers, VAE, etc.).
-- This skill owns everything else: layer translation, attention patterns, parity testing, repo layout, debugging wrong numerics.
+- This skill owns everything else: translation of the layers and of the code around them, attention patterns, parity testing up to the whole pipeline, repo layout, debugging wrong numerics.
 
 ## Core mental model
 
@@ -28,25 +30,29 @@ A port is a **transpose operation**, not a redesign. The reference implementatio
 
 Refactor only AFTER fp16 parity is locked, end-to-end output matches, and there is a concrete reason (perf, framework constraint). Refactors made during the initial port are how `ltx-2-mlx` accumulated drift that masked real bugs.
 
-If output looks almost-right but subtly off (color tint, slight blur, minor drift), assume port bug, not artifact. Numerical parity with PyTorch at the layer level is the only reliable signal.
+**Every difference from the reference is an op substitution or a marked deviation.** A deviation has one of three reasons: MLX has no such op or API, the platform lacks a dependency (a CUDA extension), or a measured framework constraint (unified memory, Metal command-buffer budget). Each one carries a comment starting with `MLX:` that gives the reason, and the port's docs list them all. A difference without that mark is a bug, including the ones that look like improvements. Reference quirks and apparent bugs are ported as they execute; fixing one is a deviation that the user decides and the docs record.
+
+If output looks almost-right but subtly off (color tint, slight blur, minor drift), assume port bug, not artifact. The reliable signal is numerical parity against the reference code itself, up to the whole pipeline (Step 6). Layer-level parity alone has passed on a port whose output was wrong (pitfall #10).
 
 ## Workflow
 
 ```
-1. Read reference        → understand exact shapes, configs, math
-2. Scaffold -mlx fork    → repo layout + mlx-arsenal imports
-3. Translate modules     → layer by layer, keep names/shapes aligned
+1. Read reference        → inventory everything it executes; exact shapes, configs, math
+2. Scaffold -mlx fork    → mirror the upstream tree, additive *_mlx.py files
+3. Translate             → statement by statement, keep names/shapes aligned
 4. Write conversion      → delegate to mlx-recipe skill
-5. Parity test           → PT ref vs MLX, layer by layer, max_abs < 1e-3 fp16
-6. End-to-end            → full pipeline, golden image/text
+5. Parity test           → reference code vs MLX, layer by layer, then unit by unit
+6. Pipeline parity gate  → reference pipeline vs MLX pipeline, same inputs and noise
 7. Quantize              → int8/int4 only after fp16 parity locked
 ```
 
-Never skip step 5. Wrong output at step 6 with no layer-level parity data is unrecoverable.
+Never skip step 5 or step 6. Step 5 localizes a bug; only step 6 shows that none is left. Until step 6 passes at the production configuration the port is "running", not "validated".
 
 ## Step 1 — Read the reference carefully
 
-Before writing any MLX code, read the PyTorch source with a skeptical eye for these six recurring traps. See `references/common-pitfalls.md` for full details and concrete examples from past ports.
+**Inventory first.** Start from the reference's entry point (its demo script or top-level pipeline call) and follow every call down to tensors, into the libraries it uses. List each file, class and function that runs, with the config values and the arguments actually passed. Write that list as a table: reference unit → its `*_mlx` counterpart → how it will be checked. The table is the scope of the port. A unit missing from it gets neither ported nor tested, which is how a scheduler ends up replaced by another one or an attention path left unwired.
+
+Then read the PyTorch source with a skeptical eye for the recurring traps below. See `references/common-pitfalls.md` for full details and concrete examples from past ports.
 
 **Quick checklist while reading:**
 
@@ -57,26 +63,30 @@ Before writing any MLX code, read the PyTorch source with a skeptical eye for th
 - [ ] **Normalization semantics** — RMSNorm, GroupNorm, LayerNorm have different default epsilons across frameworks. AdaLN variants differ (additive-only vs `x*(1+scale)+shift`).
 - [ ] **Non-obvious flags** — `qk_norm`, `pre_norm`, `use_bias`, `cross_attention_dim`, activation choice (GEGLU vs SwiGLU vs GELU). Cross-check against config, not defaults.
 - [ ] **Runtime dtype policy** — find the reference's *execution* dtype, not just the checkpoint dtype: `torch_dtype=`, `variant='fp16'`, `.half()`, `.to(device, dtype)`, autocast blocks. The port must drive activations in the SAME dtype end-to-end. Record upstream's deliberate fp32 islands (timestep embedding computed fp32 then cast, scheduler internals with `prev_sample.to(model_dtype)` recast, RoPE cos/sin `.float()` then `.to(x.dtype)`) and replicate the cast-back points exactly.
-- [ ] **Wrapper call chain** — port the code the reference *actually invokes*, not just the network module. Third-party wrappers (`RealESRGANer.enhance()`, diffusers pipeline helpers) own preprocessing, padding, channel conventions, and output quantization (`.round()` vs a truncating `astype`); rewriting them from scratch instead of transposing them line by line is where divergence hides. Read the caller and the callee TOGETHER — contract violations between them are invisible in either file alone (Hunyuan3D fed PIL-RGB into cv2-BGR-assuming `enhance()`, so the reference net ran channel-swapped). Parity tests inject prepared tensors and never cover these edges; when the reference behavior is itself a bug, deviate deliberately and document it, don't reproduce it blindly or silently.
+- [ ] **Wrapper call chain** — port the code the reference *actually invokes*, not just the network module. Third-party wrappers (`RealESRGANer.enhance()`, diffusers pipeline helpers) own preprocessing, padding, channel conventions, and output quantization (`.round()` vs a truncating `astype`); rewriting them from scratch instead of transposing them line by line is where divergence hides. Read the caller and the callee TOGETHER — contract violations between them are invisible in either file alone (Hunyuan3D fed PIL-RGB into cv2-BGR-assuming `enhance()`, so the reference net ran channel-swapped). Parity tests inject prepared tensors and never cover these edges. When the reference behavior is itself a bug, port it as it executes and tell the user; correcting it is their decision, marked and documented as a deviation.
+- [ ] **Library behaviour** — the reference's numbers include what its libraries do: diffusers `Downsample2D` pads on one side only, `F.normalize` and `F.cosine_similarity` clamp their denominators, `VaeImageProcessor` rounds, `vae.encode()` returns a distribution that the pipeline samples, an image processor resizes and crops. Read the library source for every call; do not write the "equivalent" from memory. See pitfall #11.
+- [ ] **Execution, not intent** — port what runs with the arguments it actually receives: an argument the caller never passes stays at its default, an in-place write on an aliased tensor stays aliased, a concatenate-then-reshape keeps its interleaving. Code written from an understanding of what the reference means to do is a rewrite. See pitfall #12.
 - [ ] **Checkerboard trap (the recurring one)** — if the end-to-end image comes out as periodic noise at stride 2/4/8/16, the culprit is almost always (in order): `mx.tile` used where `mx.repeat` was needed, pixel-shuffle axis order, text-encoder `hidden_states[-2]` applying N instead of N-1 layers, or scheduler dtype leaking fp32 into a bf16 DiT. See pitfall #7 for the 3-test diagnostic procedure — run it BEFORE shipping every port.
 - [ ] **Structural drift** — port the upstream pipeline's *abstractions* (Stage classes, ModalitySpec, denoising loops, guided-denoiser factories), not just its tensor ops. Don't reorder operations, don't pass arguments upstream leaves at default, don't inline / flatten / "simplify" — every shortcut becomes a hypothesis to disprove during later debugging. See pitfall #9 (`ltx-2-mlx` lesson) for the 5 concrete drift patterns.
+- [ ] **No improvements** — a better-looking bake, a workaround for a symptom, a smaller default to save memory: each one is a deviation that needs a measured framework constraint and an `MLX:` mark, and each past one hid a bug upstream of it. See pitfall #14.
 
 If any of these apply, open `references/common-pitfalls.md` and `references/attention-patterns.md` and follow the detailed guidance before writing the MLX code.
 
 ## Step 2 — Scaffold the -mlx fork
 
-Standard repo convention (see `references/repo-layout.md` for the full layout):
+The fork mirrors the upstream tree. Each ported file sits next to the upstream file it mirrors, named `<name>_mlx.py`, with the same classes and methods; upstream files are not edited, so the fork stays mergeable and every port diffs against its source. When the reference class lives in a library rather than in the repo (a diffusers pipeline, a transformers model), the port keeps the library's class and method names. Only what upstream does not have follows this skill's own convention (see `references/repo-layout.md`):
 
 ```
-<model>-mlx/
-├── README.md                        # Quick Start + HF repo link
-├── pyproject.toml                   # depends on mlx, mlx-arsenal, optionally mlx-forge
-├── <pkg>/
-│   ├── model/                       # MLX module definitions
-│   ├── pipeline_mlx.py              # high-level entrypoint, from_pretrained()
-│   └── utils/weights.py             # load_split_safetensors, HF hub fetch
+<model>-mlx/                         # fork of the upstream repo
+├── README.md                        # upstream README + MLX Quick Start, HF repo link
+├── <upstream_pkg>/
+│   ├── pipeline.py                  # upstream, untouched
+│   ├── pipeline_mlx.py              # its port: same classes, same methods
+│   ├── models/transformer.py        # upstream, untouched
+│   ├── models/transformer_mlx.py    # its port
+│   └── utils/weights_mlx.py         # MLX-only: load_split_safetensors, HF hub fetch
 └── tests/
-    ├── parity/                      # PT↔MLX numerical comparison (PT optional dep)
+    ├── parity/                      # reference code vs MLX (PT optional dep)
     └── smoke/                       # shape / config / e2e smoke
 ```
 
@@ -84,7 +94,9 @@ Standard repo convention (see `references/repo-layout.md` for the full layout):
 
 ## Step 3 — Translate modules
 
-Always prefer **`mlx.fast`** primitives over hand-rolled equivalents — they are faster and more numerically stable:
+Translate statement by statement, with the upstream file open next to the port: same order, same intermediate names, one PyTorch op replaced by its MLX op.
+
+For a single op, prefer **`mlx.fast`** primitives over hand-rolled equivalents — they are faster and more numerically stable:
 
 - `mx.fast.scaled_dot_product_attention` instead of manual QK^T/√d + softmax + V. Supports GQA natively.
 - `mx.fast.rope` for rotary embeddings.
@@ -101,6 +113,8 @@ Before hand-writing an op, check if it lives in **`mlx-arsenal`** (the user's re
 - `mlx_arsenal.tiling`: `tiled_process`, `temporal_slice_process`
 - `mlx_arsenal.layout`: `to_channels_last`, `convert_conv_weights`, `load_safetensors`
 - `mlx_arsenal.rasterize`: `rasterize_triangles`
+
+**Reuse replaces an op, never a component.** The primitives above stand in for one PyTorch op each, once a test shows the same output at the reference's configuration. The reference's own scheduler, sampler loop, guidance arithmetic and preprocessing are ported from the reference, or from the library class it instantiates, even when mlx-arsenal or an earlier port has something with the same name. A shared class follows its own library's releases, not your reference (pitfall #13). If a shared component is proven identical and you do use it, pin its version and keep the test that proves it.
 
 **Warning:** the root `__init__.py` only re-exports a subset. Import directly from submodules (`from mlx_arsenal.spatial import interpolate_nearest`) — don't trust that a missing top-level export means the op is absent.
 
@@ -145,23 +159,35 @@ def test_attention_parity():
 - Full UNet / DiT pass: `< 1e-2`
 - Anything `> 1e-1` is a port bug, not numerical drift.
 
+**The oracle is the reference code, run unmodified.** Import the upstream classes into the test (torch on the CPU, float32) instead of deriving expected values by hand. For third-party behaviour, compare against the library class itself (the diffusers scheduler, the transformers model). For code tied to a CUDA extension, run the reference class with a stand-in for the extension only. Non-neural code gets the same treatment, method by method: masks and indices exact, float maps within 1e-4. `references/reference-oracle.md` shows how to make the reference run on a Mac.
+
 **If parity fails:** isolate. Run the same test on smaller sub-modules until the divergent layer appears, then compare the PyTorch and MLX forward pass line-by-line.
 
 Tests should treat PyTorch as an **optional dev dependency** (`pip install -e ".[parity]"`) so end users installing the `-mlx` fork don't need to pull torch.
 
 Complementary invariant tests (what `mlx-arsenal` uses internally) are useful but **do not replace** PT↔MLX parity — they only catch self-consistency bugs.
 
+**Test at a size where every branch runs.** A tiling path that starts at 3072 px is not covered by a 512 px test, and an 8×8 latent does not exercise a multiview attention.
+
 **Important caveat — parity at small scale is necessary but not sufficient.** Tests with `hidden=256, num_layers=2` and random weights miss bugs that only trigger at production scale (bf16 precision accumulating over 36 layers, RoPE with real position distributions, text conditioning at trained magnitudes). Add an **end-to-end noise-path smoke test** — decode random Gaussian through the full post-DiT chain (BN inverse → unpatch → VAE.decode) — to the smoke suite. If that output has any periodic pattern, one of those spatial ops is broken at the production config, regardless of what the layer-level parity tests say. See pitfall #7 in `common-pitfalls.md` for the three-test diagnostic.
 
-## Step 6 — End-to-end validation
+## Step 6 — Pipeline parity gate
 
-Only run after layer-level parity is green.
+Only run after layer-level parity is green. This step decides whether the port is validated; a plausible image does not.
 
-- Run the full pipeline on a golden input (same seed, same prompt, same image as the PT reference).
+- **One script runs both pipelines**: the reference pipeline, unmodified, and the MLX one, on the same inputs, with every random draw injected on both sides (initial latents, VAE posterior samples). It records the latents after every denoising step and the final outputs. See `references/parity-testing.md` for the layout and `references/reference-oracle.md` for running the reference locally.
+- **Read the trajectory, not only the end.** With MLX in float32 the two pipelines agree to float precision over the whole trajectory (relative error around 1e-5). In the runtime dtype (fp16) the error is a few 1e-4 after the first step and grows smoothly to about 1% at the last one, with decoded images within about 0.3/255. Percents after the first step mean a bug in the model or its conditioning; a jump at one step means the scheduler.
+- **At the production configuration**: resolution, number of views or frames, steps, guidance. Smaller configurations are stages on the way, not the gate.
+- **Not a diffusion model?** The gate is the same with other checkpoints: logits on the same token ids and the greedy-decoded tokens for an LLM, the waveform on the same latents for a vocoder, the mesh on the same latents for a shape decoder.
+- **"The reference does not fit in memory" is a harness problem.** Compute its attention by blocks of query rows, decode one sample at a time, run it on the CPU in float32. If it still cannot run, the report says "not verified at production size" and the user is asked; the port is not declared validated on a smaller run.
 - **Verify kernel dtypes at runtime** (`smeltr record` + op summary, or `MLX_METAL_DEBUG` traces): dominant gemm/attention kernels must be in the reference dtype (`steel_gemm_*_float16_float16`, `steel_attention_float16`). Any `*_float32_float16_*` gemm or `v_copyfloat16float32` in the top ops is a dtype leak — fp16 weights being upcast on every use. Layer parity tests can't catch this (they run fp32 by design), and the output still *looks* correct; the cost is silent (Hunyuan3D-2.1: ~45% of Stage 1 GPU time).
-- Compare output: image PSNR, text BLEU, mesh vertex delta — whatever the modality allows.
+- Compare the final output with the reference's on the same injected noise: mean and maximum pixel difference, share of pixels off by more than a threshold, mesh vertex delta, token agreement. Visual inspection is a smoke test, not evidence.
 - Log peak memory (`mx.metal.get_peak_memory()`) and per-step wallclock for reference.
 - If output is wrong but every layer parity passed: suspect sampler / scheduler, RNG semantics (MLX `mx.random.normal` is NOT seed-compatible with `torch.randn`), or data preprocessing.
+
+### Reporting validation
+
+A validation statement gives what was compared (which reference code, which configuration and size, which dtype on each side), the numbers, and what was not compared. "Validated", "match" and "resolved" are for the pipeline gate at the production configuration. Anything narrower is named for what it is: "plain UNet forward at 8×8 latents within 1e-5", not "UNet: MATCH". A status that says more than was measured stays in the repo for months and stops everyone from looking.
 
 ## Step 7 — Quantize
 
@@ -182,17 +208,18 @@ Lock fp16 parity first. Only then apply quantization.
 - **RNG**: `mx.random` uses a different algorithm than PyTorch. Seeds are not cross-compatible — for parity tests, generate on one side (numpy) and inject on both.
 - **Type promotion is stricter than PyTorch's**: torch treats 0-d tensors and Python scalars as weak (a fp32 scalar sigma × fp16 latents stays fp16), MLX only weakens Python scalars — any fp32 `mx.array` (0-d included) promotes the whole expression to fp32. `mx.zeros`, `mx.ones`, `mx.random.normal`, and `mx.array(np_fp32)` all default to fp32: pass `dtype=` at every activation entry point (latents, preprocessed inputs, normalization stats, routing/one-hot buffers), or the model silently runs fp32 with per-use weight upcasts. Mirror upstream's `.to(dtype)` with `module.set_dtype(dtype)` at load.
 
-See `references/common-pitfalls.md` for a longer list including the six reading-time traps.
+See `references/common-pitfalls.md` for a longer list including the reading-time traps.
 
 ## Reference files
 
 Open these only when you actually need the detail — `SKILL.md` gives the workflow, the references give the depth.
 
 - `references/mlx-docs.md` — Curated official URLs: core framework, nn, fast, custom kernels, quantization, examples, MLX-LM, recent additions.
-- `references/common-pitfalls.md` — The six reading-time traps (defaults, head-dim misnomer, QKV interleaving, weight layout, norms, flags) with concrete past-failure examples.
+- `references/common-pitfalls.md` — The numbered pitfalls with concrete past-failure examples: the layer-level traps (defaults, head-dim misnomer, QKV interleaving, weight layout, norms, flags) and the port-level ones (structural drift, sub-component validation, library behaviour, intent vs execution, substituted components, improvements).
 - `references/attention-patterns.md` — Attention translation patterns: standard MHA, GQA, rotary, QKV interleaving detection, SDPA fast path, mask conventions.
 - `references/weight-conversion.md` — Recipe pattern, materialization requirement, per-component split, transpose conventions, quantization scope rules.
-- `references/parity-testing.md` — Test templates, threshold table, isolation strategy when a test fails, torch-as-optional-dep setup.
+- `references/parity-testing.md` — Test templates, threshold table, isolation strategy when a test fails, the pipeline-level gate, torch-as-optional-dep setup.
+- `references/reference-oracle.md` — Running the unmodified reference on Apple Silicon: imports without training dependencies, CUDA shims, stand-ins for CUDA extensions, noise injection, blockwise attention so a full-size run fits in memory.
 - `references/repo-layout.md` — `-mlx` fork standard layout, monorepo vs single-package, HF auto-download wiring, README conventions.
 
 ## Bundled scripts
@@ -204,3 +231,5 @@ Open these only when you actually need the detail — `SKILL.md` gives the workf
 - Reference implementation has multiple branches / modes and it's unclear which one production uses — ask which checkpoint / config to match.
 - A PyTorch op has no direct MLX equivalent and a custom Metal kernel is needed — confirm before writing one, since the arsenal or `mx.fast` may have added coverage.
 - About to deviate from a reference config "to fix" an artifact — stop and ask. Deviations almost always hide bugs.
+- The reference looks wrong (a bug, an odd choice) and you want to correct it in the port — port it as it executes, then ask.
+- The reference pipeline cannot be run locally for the Step 6 gate, even by blocks — say what stays unverified and ask before declaring anything validated.

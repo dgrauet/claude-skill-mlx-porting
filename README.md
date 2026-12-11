@@ -22,22 +22,25 @@ MLX ports fail in subtle, silent ways. The same line of code that works in PyTor
 
 Each of these has burned a real port. The skill turns this hard-won knowledge into a checklist-driven workflow Claude can follow on your behalf.
 
+The layers are the smaller part of the problem. On one port, 77 divergences from the reference were fixed after the first version, most of them outside the network: a scheduler that carried the reference's name and ran another algorithm, library behaviour rewritten from memory, "improved" post-processing, and a status document that said "match" on the strength of one small forward pass. The skill therefore treats a port as everything the reference executes, requires each difference to be marked and justified, and only calls a port validated once the reference pipeline and the MLX one agree on the same inputs and noise.
+
 ## What's inside
 
 ```
 mlx-porting/
-├── SKILL.md                        # 7-step workflow + six reading-time traps
+├── SKILL.md                        # 7-step workflow, reading-time traps, pipeline parity gate
 ├── references/
 │   ├── mlx-docs.md                 # Curated official MLX URLs (core, nn, fast, quant, WWDC25…)
-│   ├── common-pitfalls.md          # The six traps with concrete past-failure examples
+│   ├── common-pitfalls.md          # 14 numbered pitfalls with concrete past-failure examples
 │   ├── attention-patterns.md       # Standard MHA / GQA / RoPE / interleaved QKV / SDPA fast path
 │   ├── weight-conversion.md        # mlx-forge recipe pattern, materialization rule, transpose
-│   ├── parity-testing.md           # PT↔MLX test templates, threshold table, bisection strategy
+│   ├── parity-testing.md           # PT↔MLX test templates, threshold table, bisection, pipeline gate
+│   ├── reference-oracle.md         # Running the unmodified reference on a Mac (shims, blockwise attention)
 │   └── repo-layout.md              # `-mlx` fork standard layout, pyproject, HF auto-download
 ├── scripts/
 │   └── parity_helpers.py           # Reusable PT↔MLX helpers (assert_parity, load_pt_state_into_mx…)
 └── evals/
-    └── evals.json                  # Five representative test cases used to validate the skill
+    └── evals.json                  # Seven representative test cases used to validate the skill
 ```
 
 ## Installation

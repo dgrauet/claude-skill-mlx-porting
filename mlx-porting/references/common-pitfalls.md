@@ -1,6 +1,8 @@
 # Common PyTorch → MLX Port Pitfalls
 
-Six recurring traps that have broken past ports. Each comes with a concrete failure mode — read these *before* writing MLX code, not after debugging wrong output.
+Recurring traps that have broken past ports. Each comes with a concrete failure mode — read these *before* writing MLX code, not after debugging wrong output.
+
+Pitfalls 1 to 8 are about layers and tensors. Pitfalls 9 to 14 are about the port as a whole: what gets ported, from what, and what counts as validated. On the Hunyuan3D-2.1 port, 77 divergences were fixed after the first version, and most belonged to the second group.
 
 ## 1. Constructor defaults silently diverging from model config
 
@@ -183,11 +185,91 @@ Do this for every Tekken-family tokenizer, not just Pixtral. `add_special_tokens
 
 **Prevention rule:** during initial translation, if you catch yourself thinking "it's simpler to write it this way" or "I don't need this abstraction" or "I'll just inline it" — stop. That sentence is the drift starting. Port the abstraction verbatim. Note the cleanup idea for a post-parity pass that may never come, and that's fine.
 
+## 10. Sub-component parity taken for validation
+
+**What goes wrong:** the layer tests pass, the status says "match", and the pipeline is wrong. The statement is read as covering the port, so nobody compares anything else.
+
+**Past failure (Hunyuan3D-2.1 paint stage, April to December 2026):** the status document was titled "Numerical Validation - RESOLVED" and listed "Full UNet final: 1.17e-5, MATCH". What had run was one forward of the plain SD 2.1 UNet on 8×8 latents, with the multiview, reference and DINO attention weights dropped from the checkpoint. The document stayed as it was for eight months. When the reference pipeline was finally run next to the MLX one on the same noise:
+
+| Compared | Result |
+|---|---|
+| Noise prediction, reference-attention batch | 32% off (value layout, pitfall #12) |
+| Noise prediction, unconditional batch | 9% off (RoPE voxel indices) |
+| Latents at the last of 15 steps | 53% off |
+| Decoded images | 16.6/255 mean difference, 54% of pixels off by more than 20/255 |
+
+Two more claims of the same kind in that port:
+- "VAE encode: bit-identical" covered the weights. The forward pass was never compared and shifted the latents by 7 px (pitfall #11).
+- A tiled UV rasterization was "verified pixel-level at 512²". The tiling only starts at 3072 px, where it moved 5% of the texels to another face.
+
+**Rule:** a parity result covers the code that ran, at the size it ran, and nothing else. The port is validated by the pipeline gate (SKILL.md Step 6): reference pipeline against MLX pipeline, same inputs and noise, production configuration. Write every status line with its coverage: what was compared, at which size and dtype, and what was not.
+
+## 11. Library behaviour the reference relies on
+
+**What goes wrong:** the reference calls a library function, and the port writes "the same thing" from memory. The library does something slightly different from the textbook version, and the difference is in the trained model's inputs.
+
+**Past failures (all Hunyuan3D-2.1):**
+
+| Reference call | What the port wrote | Effect |
+|---|---|---|
+| diffusers `Downsample2D` in the VAE encoder: `padding=0` after `F.pad(x, (0, 1, 0, 1))` | symmetric `padding=1` | latents shifted by 7 px; round-trip error 15.6/255 instead of 2.2 |
+| diffusers `rescale_zero_terminal_snr`: shifts and scales the whole alpha curve | clamped the last value only | every timestep's alpha and sigma off, desaturated output |
+| diffusers timestep embedding with `downscale_freq_shift=0`: divides by `half_dim` | divided by `half_dim - 1` | embedding off by 1.06 |
+| `F.normalize` (clamps the norm at eps) | `n / sqrt(n·n + 1e-12)` | normals shorter than 0.999 on 8.4% of the faces |
+| `VaeImageProcessor` and `RealESRGANer.enhance`: convert to float32 and round | truncating `astype` | about half the pixels off by 1/255 |
+| transformers DINOv2: image processor (resize, 224 px crop, 257 tokens), bicubic position embeddings without antialias | fed 518 px and pooled the tokens; antialiased interpolation | 79% token error, then 11% |
+| `vae.encode(x).latent_dist.sample()` | took the mean | small here, wrong by construction |
+| `F.conv2d(mask, kernel) > 0` | `cv2.filter2D`, which uses an FFT from 11×11 kernels and leaves 1e-13 noise that the `<= 0` test rejects | 12 points of usable pixels lost per view |
+
+**Rule:** every library call in the Step 1 inventory is read in the library's source, at the version the reference pins, and transposed like the reference's own code. Its test compares with the library object itself (`diffusers` scheduler, `transformers` model, `AutoencoderKL`), not with a formula.
+
+## 12. Porting the intent instead of the execution
+
+**What goes wrong:** the port implements what the reference code seems to mean, in a cleaner form. The trained model depends on what the code does.
+
+**Past failures (Hunyuan3D-2.1 paint):**
+
+- **An argument nobody passes.** The pipeline can raise the guidance scale on side views from the camera azimuths. The reference wrapper never passes the azimuths, so the scale is 1 everywhere. The port passed them: four views ran at guidance 6.0 instead of 3.0, 21/255 on the rendered views.
+- **A layout that is not the textbook one.** The reference attention concatenates `[to_v, to_v_mr]` and reshapes to `(heads, 2 * head_dim)`, so head `h` gets chunks `2h` and `2h + 1`. The port ran one clean attention per material: 32% on the noise prediction. This is pitfall #3 again, on values instead of QKV, in the same repo, eight months later.
+- **Aliasing and in-place writes.** `position.half()` returns the caller's tensor when it is already fp16, and a later in-place write zeroes its background, so the coarser voxel levels average the background in. The port computed every level from clean maps in float32: 22% to 94% of the indices differed, depending on the level.
+- **The usual recipe.** Unconditional text embeddings were zeros, as in standard classifier-free guidance. The reference uses `negative_prompt_embeds = prompt_embeds`, learned tokens. In the same way, a module fed with `ImageProjModel(0)` was skipped as "zero conditioning"; its output is not zero.
+- **An apparent bug.** `for i in range(len(enhance_images))` counts the two keys of a dict, so only the first two views are resized. The port reproduces it.
+
+**Rule:** for each statement, port what executes with the values it actually receives: defaults that are never overridden, aliasing, in-place writes, concatenate-then-reshape layouts, loop bounds as written. When the reference looks wrong, port it as it is and tell the user. "What a pipeline of this kind usually does" is not a source.
+
+## 13. A generic or shared component substituted for the reference's own
+
+**What goes wrong:** a scheduler, a guidance helper or an export routine already exists in mlx-arsenal or in a previous port, under the same name as the reference's. It gets used in place of a port of the reference's.
+
+**Past failures (Hunyuan3D-2.1):**
+
+- **Same name, other algorithm.** `UniPCMultistepSchedulerMLX` took a single first-order DDIM step, without history or corrector. Its timesteps were the reference's, so nothing looked wrong. The back view changed by 31.6/255 once the real UniPC was ported and checked against `diffusers.UniPCMultistepScheduler` (2e-6 on shared model outputs).
+- **A shared class that moved.** The shape stage's local scheduler was replaced by `mlx_arsenal.diffusion.FlowMatchEulerDiscreteScheduler` after a bit-exact check. A later mlx-arsenal release aligned that class with diffusers (terminal sigma 0), while the reference's schedule is reversed and ends at 1. The requirement only set a floor, so every fresh install produced a flat SDF and crashed. Three outside users reported it before it was fixed.
+
+**Rule:** reuse replaces an op, never a component. The reference's scheduler, sampler loop, guidance arithmetic, preprocessing and export are ported from the reference or from the library class it instantiates, and tested against that class step by step with shared model outputs. If a shared component is proven identical and used anyway, pin its version and keep the proving test in the port's suite.
+
+## 14. Improvements and workarounds
+
+**What goes wrong:** a result looks bad, and the port gets a better algorithm, a different default or a workaround. The symptom fades, the bug that caused it stays, and the port now differs in two places.
+
+**Past failures (Hunyuan3D-2.1 paint), each one later removed:**
+
+- Texture bake: winner-takes-all per texel, then per face, instead of the reference's cosine-weighted blend. Visible seams.
+- UV inpainting: seeds averaged over UV islands, whole faces filled with a margin, and a nearest-texel pass that overwrote the Navier-Stokes result. With the reference recipe restored, the texture is byte-identical to the one of the reference's compiled extension.
+- DINOv2 fed at 518 px and pooled, to work around a token error blamed on the input size. The cause was antialiasing in the position-embedding interpolation (pitfall #11).
+- DINOv2 forced to float32 on a diagnosis that did not reproduce when measured.
+- A 4×4 tiled rasterization added for a Metal budget and kept after the budget was gone: UV grid drift of 0.75 texel.
+- Config changes made while chasing artifacts: 8 views instead of 6, 25 steps instead of 15, another seed, another texture size.
+- An MLX-only chunking of the views (`chunk_size=1`) that made `n_views == 1` and silently disabled the multiview attention.
+
+**Rule:** a bad-looking output is a reason to compare with the reference, not to change the algorithm. A deviation needs a measured framework constraint, an `MLX:` comment and a line in the docs, and it is removed when the constraint is gone. An optimization that changes the batch or chunk layout is tested for leaving every branch reachable.
+
 ## Reading strategy
 
-When reading PyTorch source before porting, open three files side-by-side:
+When reading PyTorch source before porting, open four files side-by-side:
 1. The module file (`model.py`).
 2. The config (`config.json` in the checkpoint).
 3. The base class from the parent framework (diffusers / transformers).
+4. The caller, up to the entry point: what it passes, and what it leaves at default.
 
-The module defaults often mislead; the config is the oracle; the parent class hides additional defaults one level deeper.
+The module defaults often mislead; the config is the oracle; the parent class hides additional defaults one level deeper; the caller decides which code path runs at all.
